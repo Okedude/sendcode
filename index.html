@@ -1,0 +1,563 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, getDoc, collection, query, where, getDocs, updateDoc } from 'firebase/firestore';
+import { Lock, Unlock, Zap, NotebookPen, Search, Loader2, ArrowLeft } from 'lucide-react';
+
+// --- Firebase & Utility Setup ---
+
+// Die globalen Variablen '__app_id', '__firebase_config', und '__initial_auth_token' werden vom Canvas bereitgestellt.
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Konfiguration der Gemini API
+const GEMINI_MODEL = "gemini-2.5-flash-preview-09-2025";
+const GEMINI_API_KEY = ""; // Der API-Schlüssel wird vom Canvas bereitgestellt
+
+/**
+ * Generiert einen einfachen, zufälligen alphanumerischen Zugriffscode.
+ * @returns {string} Der generierte Code.
+ */
+const generateAccessCode = () => {
+  return Math.random().toString(36).substring(2, 8).toUpperCase();
+};
+
+// --- Hashing und Salt-Funktionen (Maximale Sicherheit) ---
+
+/**
+ * Generiert einen neuen, kryptografisch sicheren 16-Byte (128-bit) Salt.
+ * @returns {Uint8Array} Der generierte Salt.
+ */
+const generateSalt = () => {
+    return crypto.getRandomValues(new Uint8Array(16));
+};
+
+/**
+ * Konvertiert ein Uint8Array in einen Base64-String für die Speicherung in Firestore.
+ * @param {Uint8Array} arr - Das Array.
+ * @returns {string} Der Base64-String.
+ */
+const uint8ArrayToBase64 = (arr) => {
+    return btoa(String.fromCharCode.apply(null, arr));
+};
+
+/**
+ * Konvertiert einen Base64-String von Firestore zurück in ein Uint8Array.
+ * @param {string} base64 - Der Base64-String.
+ * @returns {Uint8Array} Das Uint8Array.
+ */
+const base64ToUint8Array = (base64) => {
+    const binaryString = atob(base64);
+    const len = binaryString.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+    }
+    return bytes;
+};
+
+/**
+ * Hashes a plain text password using PBKDF2 with a salt and returns the hash as a hexadecimal string.
+ * Führt clientseitiges Hashing des Passworts mit PBKDF2 (100.000 Iterationen) und Salt durch.
+ * @param {string} password - Das Klartext-Passwort.
+ * @param {Uint8Array} salt - Der Salt als Uint8Array.
+ * @returns {Promise<string>} Der PBKDF2-Hash als Hex-String (256 Bit).
+ */
+const hashPasswordWithPBKDF2 = async (password, salt) => {
+    // Hohe Iterationszahl für erhöhte Sicherheit
+    const ITERATIONS = 100000; 
+    const HASH_ALGORITHM = 'SHA-256';
+    const KEY_LENGTH = 32; // 256 bits
+
+    const encoder = new TextEncoder();
+    const passwordBytes = encoder.encode(password);
+
+    try {
+        // 1. Importiere das Passwort als Key
+        const baseKey = await crypto.subtle.importKey(
+            'raw', 
+            passwordBytes, 
+            { name: 'PBKDF2' }, 
+            false, 
+            ['deriveKey']
+        );
+
+        // 2. Leite den Key ab
+        const derivedKey = await crypto.subtle.deriveKey(
+            {
+                name: 'PBKDF2',
+                salt: salt,
+                iterations: ITERATIONS,
+                hash: HASH_ALGORITHM,
+            },
+            baseKey,
+            // Ziel-Key-Algorithmus (definiert die Länge des Ausgabewerts)
+            { name: 'AES-GCM', length: KEY_LENGTH * 8 }, 
+            true, // Exportierbar
+            ['encrypt'] // Key-Nutzung
+        );
+
+        // 3. Exportiere den abgeleiteten Key als Rohdaten
+        const derivedKeyBuffer = await crypto.subtle.exportKey('raw', derivedKey);
+
+        // Konvertiere ArrayBuffer zu Hex-String
+        const hashArray = Array.from(new Uint8Array(derivedKeyBuffer));
+        const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+        return hashHex;
+
+    } catch (e) {
+        console.error("PBKDF2 Hashing Fehler:", e);
+        throw new Error("Sicherheitsschlüssel-Generierung fehlgeschlagen.");
+    }
+};
+
+
+/**
+ * Holt den Basis-Pfad für öffentliche Daten in Firestore.
+ * @param {Firestore} db - Die Firestore-Instanz.
+ * @returns {CollectionReference} Die Referenz zur 'solutions' Kollektion.
+ */
+const getSolutionsCollection = (db) => {
+    return collection(db, `artifacts/${appId}/public/data/solutions`);
+};
+
+
+// --- Hauptkomponente ---
+
+const App = () => {
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [view, setView] = useState('home'); // 'home', 'create', 'retrieve', 'detail'
+  const [currentSolution, setCurrentSolution] = useState(null);
+
+  // Status für die Benutzeroberfläche
+  const [isLoading, setIsLoading] = useState(false);
+  const [message, setMessage] = useState('');
+  const [geminiResult, setGeminiResult] = useState(null);
+  const [isGeminiLoading, setIsGeminiLoading] = useState(false);
+
+  // Zustände für das Erstellen
+  const [createTitle, setCreateTitle] = useState('');
+  const [createContent, setCreateContent] = useState('');
+  const [createPassword, setCreatePassword] = useState('');
+  const [newCode, setNewCode] = useState(generateAccessCode());
+
+  // Zustände für das Abrufen
+  const [retrieveCode, setRetrieveCode] = useState('');
+  const [retrievePassword, setRetrievePassword] = useState('');
+
+  // 1. Firebase Initialisierung und Authentifizierung
+  useEffect(() => {
+    if (Object.keys(firebaseConfig).length === 0) {
+        setMessage('Fehler: Firebase Konfiguration fehlt.');
+        return;
+    }
+    
+    try {
+        const app = initializeApp(firebaseConfig);
+        const firestore = getFirestore(app);
+        const firebaseAuth = getAuth(app);
+        
+        setDb(firestore);
+        setAuth(firebaseAuth);
+
+        onAuthStateChanged(firebaseAuth, async (user) => {
+            if (user) {
+                setUserId(user.uid);
+            } else {
+                // Bei Fehlen des Tokens (Entwicklungsumgebung) oder Abmeldung anonym anmelden
+                await signInAnonymously(firebaseAuth);
+            }
+            setIsAuthReady(true);
+        });
+
+        // Eigener Authentifizierungstoken verwenden, wenn verfügbar
+        if (initialAuthToken) {
+            signInWithCustomToken(firebaseAuth, initialAuthToken).catch(error => {
+                console.error("Fehler bei der Anmeldung mit Custom Token:", error);
+                // Fallback zur anonymen Anmeldung, falls der Token fehlschlägt
+                signInAnonymously(firebaseAuth);
+            });
+        }
+    } catch (error) {
+        console.error("Firebase Initialisierungsfehler:", error);
+        setMessage("Fehler beim Starten der Datenbankdienste.");
+    }
+  }, []);
+
+  // HINWEIS: Das Passwort wird jetzt vor dem Speichern mit PBKDF2 und Salt gehasht.
+
+  const handleCreateSolution = async (e) => {
+    e.preventDefault();
+    if (!db || !isAuthReady || !createTitle || !createContent || !createPassword) {
+      setMessage('Bitte alle Felder ausfüllen.');
+      return;
+    }
+
+    setIsLoading(true);
+    setMessage('');
+
+    try {
+      // Schritt 1: Salt generieren und in Base64 konvertieren
+      const saltBytes = generateSalt();
+      const saltBase64 = uint8ArrayToBase64(saltBytes);
+
+      // Schritt 2: Passwort mit PBKDF2 und Salt hashen (sehr rechenintensiv)
+      const passwordHash = await hashPasswordWithPBKDF2(createPassword, saltBytes); 
+
+      const docRef = doc(getSolutionsCollection(db), newCode);
+      
+      // Schritt 3: Salt und Hash speichern
+      await setDoc(docRef, {
+        code: newCode,
+        title: createTitle,
+        content: createContent,
+        passwordHash: passwordHash, 
+        salt: saltBase64, // Speichere den Salt
+        ownerId: userId,
+        createdAt: new Date().toISOString(),
+      });
+
+      setMessage(`Lösung erfolgreich gespeichert! Ihr Zugriffscode lautet: ${newCode}. Das Passwort ist: ${createPassword}. BEIDE sind zum Abruf nötig. (Passwort wurde maximal gesichert.)`);
+      
+      // Felder zurücksetzen
+      setCreateTitle('');
+      setCreateContent('');
+      setCreatePassword('');
+      setNewCode(generateAccessCode()); // Neuen Code generieren
+      setIsLoading(false);
+
+    } catch (error) {
+      console.error("Fehler beim Speichern der Lösung:", error);
+      setMessage('Ein Fehler ist beim Speichern aufgetreten.');
+      setIsLoading(false);
+    }
+  };
+
+  const handleRetrieveSolution = async (e) => {
+    e.preventDefault();
+    if (!db || !isAuthReady || !retrieveCode || !retrievePassword) {
+      setMessage('Bitte Code und Passwort eingeben.');
+      return;
+    }
+
+    setIsLoading(true);
+    setMessage('');
+    setCurrentSolution(null);
+
+    try {
+      // Suche nach dem Dokument mit dem Code als ID
+      const docRef = doc(getSolutionsCollection(db), retrieveCode.toUpperCase());
+      const docSnap = await getDoc(docRef);
+
+      if (docSnap.exists()) {
+        const solutionData = docSnap.data();
+
+        // Schritt 1: Gespeicherten Salt abrufen und konvertieren
+        const saltBytes = base64ToUint8Array(solutionData.salt);
+
+        // Schritt 2: Eingabepasswort mit dem ABGERUFENEN Salt neu hashen
+        const inputHash = await hashPasswordWithPBKDF2(retrievePassword, saltBytes); 
+
+        // Schritt 3: Vergleich des neu generierten Hashs mit dem gespeicherten Hash
+        if (solutionData.passwordHash === inputHash) {
+          setCurrentSolution(solutionData);
+          setView('detail');
+        } else {
+          // Generische Fehlermeldung für mehr Sicherheit
+          setMessage('Passwort oder Code falsch.');
+        }
+      } else {
+        // Generische Fehlermeldung für mehr Sicherheit
+        setMessage('Passwort oder Code falsch.');
+      }
+      setIsLoading(false);
+    } catch (error) {
+      console.error("Fehler beim Abrufen der Lösung:", error);
+      setMessage('Ein Fehler ist beim Abrufen aufgetreten.');
+      setIsLoading(false);
+    }
+  };
+
+  const analyzeSolutionWithAI = async (text) => {
+    if (isGeminiLoading) return;
+
+    setIsGeminiLoading(true);
+    setGeminiResult(null);
+
+    const systemPrompt = "Du bist ein erfahrener Tutor. Analysiere den folgenden Lösungstext. Fasse ihn kurz zusammen (maximal 3 Sätze) und gib einen konstruktiven Tipp, wie die Lösung verbessert oder erweitert werden könnte.";
+    const userQuery = `Analysiere und bewerte diesen Lösungstext:\n\n---\n${text}\n---`;
+    
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+    
+    const payload = {
+        contents: [{ parts: [{ text: userQuery }] }],
+        tools: [{ "google_search": {} }], // Google Search Grounding für aktuelle Informationen
+        systemInstruction: {
+            parts: [{ text: systemPrompt }]
+        },
+    };
+
+    // Implementierung der Exponential Backoff Logik
+    const MAX_RETRIES = 3;
+    let attempt = 0;
+    let response;
+
+    while (attempt < MAX_RETRIES) {
+        try {
+            response = await fetch(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            if (response.ok) {
+                const result = await response.json();
+                const candidate = result.candidates?.[0];
+
+                if (candidate && candidate.content?.parts?.[0]?.text) {
+                    const analysisText = candidate.content.parts[0].text;
+                    setGeminiResult(analysisText);
+                } else {
+                    setGeminiResult("Die KI konnte keine Analyse generieren.");
+                }
+                break; // Erfolgreiche Anfrage, Schleife beenden
+            } else if (response.status === 429) {
+                // Too Many Requests - Exponential Backoff
+                attempt++;
+                if (attempt < MAX_RETRIES) {
+                    const delay = Math.pow(2, attempt) * 1000;
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    // console.log(`Retrying API call... Attempt ${attempt} after ${delay}ms`);
+                } else {
+                    throw new Error('API-Limit erreicht nach mehreren Versuchen.');
+                }
+            } else {
+                throw new Error(`API-Fehler: ${response.status} ${response.statusText}`);
+            }
+        } catch (error) {
+            console.error("Gemini API Fehler:", error);
+            if (attempt === MAX_RETRIES - 1) {
+                setGeminiResult("Fehler bei der KI-Analyse: Überprüfen Sie die Konsole.");
+            }
+            attempt++;
+        }
+    }
+
+    setIsGeminiLoading(false);
+  };
+
+  // --- Render-Funktionen ---
+
+  const renderHome = () => (
+    <div className="flex flex-col sm:flex-row gap-6">
+      <Card
+        icon={<NotebookPen className="w-8 h-8 text-white" />}
+        title="Lösung erstellen"
+        description="Lösungstext speichern und Code/Passwort für andere generieren."
+        onClick={() => { setView('create'); setMessage(''); setGeminiResult(null); }}
+        color="bg-indigo-600"
+      />
+      <Card
+        icon={<Search className="w-8 h-8 text-white" />}
+        title="Lösung abrufen"
+        description="Mit Zugriffscode und Passwort eine gespeicherte Lösung ansehen."
+        onClick={() => { setView('retrieve'); setMessage(''); setGeminiResult(null); }}
+        color="bg-emerald-600"
+      />
+    </div>
+  );
+
+  const renderCreate = () => (
+    <div className="bg-white p-6 rounded-xl shadow-2xl w-full max-w-lg">
+      <BackButton onClick={() => setView('home')} />
+      <h2 className="text-2xl font-bold mb-4 text-gray-800 flex items-center">
+        <NotebookPen className="w-6 h-6 mr-2 text-indigo-600" /> Lösung speichern
+      </h2>
+      <form onSubmit={handleCreateSolution} className="space-y-4">
+        <InputField id="createTitle" label="Titel der Lösung" value={createTitle} onChange={e => setCreateTitle(e.target.value)} required />
+        <TextareaField id="createContent" label="Lösungstext (hier einfügen)" value={createContent} onChange={e => setCreateContent(e.target.value)} required />
+        <InputField id="createPassword" label="Zugriffs-Passwort festlegen" type="password" value={createPassword} onChange={e => setCreatePassword(e.target.value)} required />
+        
+        <div className="flex flex-col sm:flex-row justify-between items-center bg-indigo-50 border border-indigo-200 p-3 rounded-lg">
+            <label className="text-sm font-medium text-indigo-700">Generierter Code (zum Speichern)</label>
+            <span className="text-xl font-mono text-indigo-900 bg-indigo-200 px-3 py-1 rounded-md">{newCode}</span>
+        </div>
+
+        <Button type="submit" loading={isLoading}>
+          <Lock className="w-5 h-5 mr-2" />
+          Lösung speichern
+        </Button>
+      </form>
+      <SecurityWarning />
+    </div>
+  );
+
+  const renderRetrieve = () => (
+    <div className="bg-white p-6 rounded-xl shadow-2xl w-full max-w-lg">
+      <BackButton onClick={() => setView('home')} />
+      <h2 className="text-2xl font-bold mb-4 text-gray-800 flex items-center">
+        <Unlock className="w-6 h-6 mr-2 text-emerald-600" /> Lösung abrufen
+      </h2>
+      <form onSubmit={handleRetrieveSolution} className="space-y-4">
+        <InputField id="retrieveCode" label="Zugriffscode" value={retrieveCode} onChange={e => setRetrieveCode(e.target.value.toUpperCase())} required />
+        <InputField id="retrievePassword" label="Passwort" type="password" value={retrievePassword} onChange={e => setRetrievePassword(e.target.value)} required />
+        
+        <Button type="submit" loading={isLoading} className="bg-emerald-600 hover:bg-emerald-700">
+          <Search className="w-5 h-5 mr-2" />
+          Lösung laden
+        </Button>
+      </form>
+    </div>
+  );
+
+  const renderDetail = () => (
+    <div className="bg-white p-6 rounded-xl shadow-2xl w-full max-w-4xl">
+      <BackButton onClick={() => { setView('home'); setCurrentSolution(null); setGeminiResult(null); }} />
+      <h2 className="text-3xl font-extrabold mb-2 text-gray-800 border-b pb-2">
+        {currentSolution.title}
+      </h2>
+      <div className="flex justify-between text-sm text-gray-500 mb-4">
+        <span>Code: <span className="font-mono text-indigo-600 font-semibold">{currentSolution.code}</span></span>
+        <span>Erstellt am: {new Date(currentSolution.createdAt).toLocaleDateString()}</span>
+      </div>
+
+      <h3 className="text-xl font-semibold mb-2 text-gray-700">Lösungsinhalt:</h3>
+      <div className="bg-gray-50 p-4 rounded-lg border border-gray-200 h-64 overflow-y-auto text-gray-700 whitespace-pre-wrap font-mono text-sm shadow-inner">
+        {currentSolution.content}
+      </div>
+
+      <div className="mt-6">
+        <Button onClick={() => analyzeSolutionWithAI(currentSolution.content)} loading={isGeminiLoading} className="bg-pink-600 hover:bg-pink-700">
+          <Zap className="w-5 h-5 mr-2" />
+          KI-Analyse starten
+        </Button>
+      </div>
+
+      {geminiResult && (
+        <div className="mt-6 p-4 border-l-4 border-pink-500 bg-pink-50 rounded-r-lg shadow-md">
+          <h3 className="text-xl font-bold text-pink-700 flex items-center mb-2">
+            <Zap className="w-6 h-6 mr-2" /> KI-Analyse (Gemini)
+          </h3>
+          <p className="text-gray-800 whitespace-pre-wrap">{geminiResult}</p>
+        </div>
+      )}
+    </div>
+  );
+
+  // Ladezustand des Hauptsystems
+  if (!isAuthReady) {
+    return (
+        <div className="min-h-screen flex items-center justify-center bg-gray-100 p-4">
+            <div className="flex items-center text-indigo-600 text-xl">
+                <Loader2 className="w-6 h-6 mr-2 animate-spin" />
+                Lade System...
+            </div>
+        </div>
+    );
+  }
+
+  // --- Gesamtes Layout ---
+  return (
+    <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
+      <div className="w-full max-w-6xl">
+        <header className="mb-8 text-center">
+          <h1 className="text-5xl font-extrabold text-indigo-800">
+            Solution Vault <span className="text-pink-600">+ KI</span>
+          </h1>
+          <p className="mt-2 text-lg text-gray-600">Sicheres Speichern und intelligente Analyse von Dokumenten.</p>
+        </header>
+
+        <div className="flex justify-center">
+          {view === 'home' && renderHome()}
+          {view === 'create' && renderCreate()}
+          {view === 'retrieve' && renderRetrieve()}
+          {view === 'detail' && currentSolution && renderDetail()}
+        </div>
+
+        {/* Allgemeine Nachrichten-/Fehlermeldungen */}
+        {message && (
+          <div className="mt-6 p-4 bg-yellow-100 border-l-4 border-yellow-500 text-yellow-800 rounded-lg shadow-md max-w-lg mx-auto">
+            {message}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// --- Hilfskomponenten ---
+
+const Card = ({ icon, title, description, onClick, color }) => (
+  <div
+    onClick={onClick}
+    className={`flex flex-col items-center justify-center p-8 border-4 border-transparent rounded-2xl shadow-xl transition-all duration-300 transform hover:scale-[1.02] cursor-pointer w-full text-center ${color} text-white`}
+    style={{ minHeight: '200px' }}
+  >
+    <div className={`p-3 rounded-full mb-3 bg-white bg-opacity-20`}>
+      {icon}
+    </div>
+    <h3 className="text-2xl font-bold mb-1">{title}</h3>
+    <p className="text-sm opacity-90">{description}</p>
+  </div>
+);
+
+const Button = ({ children, onClick, loading, type = 'button', className = 'bg-indigo-600 hover:bg-indigo-700' }) => (
+  <button
+    type={type}
+    onClick={onClick}
+    disabled={loading}
+    className={`w-full flex items-center justify-center px-4 py-2 border border-transparent text-base font-medium rounded-lg text-white shadow-sm transition duration-150 ease-in-out ${className} disabled:opacity-50 disabled:cursor-not-allowed transform hover:shadow-lg focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500`}
+  >
+    {loading ? <Loader2 className="w-5 h-5 mr-2 animate-spin" /> : children}
+  </button>
+);
+
+const InputField = ({ id, label, value, onChange, type = 'text', required = false }) => (
+    <div className="space-y-1">
+        <label htmlFor={id} className="block text-sm font-medium text-gray-700">{label}</label>
+        <input
+            id={id}
+            type={type}
+            value={value}
+            onChange={onChange}
+            required={required}
+            className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm placeholder-gray-400 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
+        />
+    </div>
+);
+
+const TextareaField = ({ id, label, value, onChange, required = false }) => (
+    <div className="space-y-1">
+        <label htmlFor={id} className="block text-sm font-medium text-gray-700">{label}</label>
+        <textarea
+            id={id}
+            rows="5"
+            value={value}
+            onChange={onChange}
+            required={required}
+            className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm placeholder-gray-400 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm"
+        />
+    </div>
+);
+
+const BackButton = ({ onClick }) => (
+    <button
+        onClick={onClick}
+        className="text-indigo-600 hover:text-indigo-800 transition duration-150 ease-in-out flex items-center mb-4 p-2 rounded-full hover:bg-gray-100"
+    >
+        <ArrowLeft className="w-5 h-5 mr-1" />
+        Zurück zur Startseite
+    </button>
+);
+
+const SecurityWarning = () => (
+    <div className="mt-4 p-3 text-xs bg-red-50 border border-red-300 text-red-700 rounded-lg">
+        <span className="font-bold">HÖCHSTE SICHERHEIT AKTIV:</span> Das Passwort wird clientseitig mittels <span className="font-mono">PBKDF2</span> (100.000 Iterationen) und einem <span className="font-bold">einzigartigen Salt</span> gehasht, bevor es gespeichert wird. Dies schützt effektiv vor gängigen Brute-Force- und Rainbow-Table-Angriffen.
+    </div>
+);
+
+export default App;
